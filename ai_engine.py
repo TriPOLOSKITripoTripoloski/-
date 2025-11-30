@@ -237,29 +237,174 @@ def minimax_choose_actions(state:GameState, player_id:int, depth:int=MINIMAX_DEF
         return []
 
 def get_attacks_for_bot(bot, game):
-    # инициализация фазы
-    if not hasattr(bot, "phase"):
-        bot.phase = 0
-        bot.phase_turns = 0
+    """
+    Построение атак для бота.
+    - Для каждой приоритетной (усиленной) клетки строится своя цепочка.
+    - Каждая исходная клетка делает одну направленную последовательность шагов.
+    - Планирование использует виртуальную энергию (vp) и не делает преждевременных «стоп»-проверок.
+    - Если цель уже запланирована другой цепочкой — пропускается.
+    """
+    attacks = []
+    planned_targets = set()
 
-    # увеличиваем счетчик ходов бота (реальная смена фазы после 3 ходов)
-    bot.phase_turns = getattr(bot, "phase_turns", 0) + 1
-    if bot.phase_turns >= 3:
-        bot.phase = 1
+    board = game.board
+    shape = game.board_shape
+    rows = len(board)
+    cols = len(board[0]) if rows > 0 else 0
 
-    # ФАЗА 0: только нейтральные цепочки (накопление/захват нейтралов)
-    if bot.phase == 0:
-        return chain_attack_neutral_only(bot, game)
+    # Определяем фазу: до 3 хода — нейтралы, после — агрессия на базы
+    neutral_phase = getattr(game, "turn_num", 0) <= 3
 
-    # ФАЗА 1: приоритет — базы врага
-    target_base = find_enemy_base(bot, game)
+    # Сбор приоритетных клеток: владельцы bot с power > 1 (сортируем по силе и пограничности)
+    def border_count(rc):
+        r, c = rc
+        cnt = 0
+        for nr, nc in neighbors_coords(r, c, rows, cols):
+            if board[nr][nc].owner != bot:
+                cnt += 1
+        return cnt
 
-    if target_base:
-        return chain_attack_to_target(bot, game, target_base)
+    priority_cells = []
+    for r, c in shape:
+        cell = board[r][c]
+        if getattr(cell, "owner", None) is bot and getattr(cell, "power", 0) > 1:
+            # tuple: (r,c,power,border_cnt)
+            priority_cells.append((r, c, cell.power, border_count((r, c))))
 
-    # если баз нет — fallback на нейтралы
-    return chain_attack_neutral_only(bot, game)
+    # сортировка: сначала по силе, затем по пограничности (чтобы тратить вложенную энергию ближайшего к врагу)
+    priority_cells.sort(key=lambda x: (x[2], x[3]), reverse=True)
 
+    # ограничения, чтобы не создать гигантский список атак
+    MAX_CHAIN_LEN = 15   # макс шагов одной цепочки
+    MAX_TOTAL_ATTACKS = 35
+
+    # Для каждой приоритетной клетки строим независимую цепочку
+    for (sr, sc, spower, _border) in priority_cells:
+        if len(attacks) >= MAX_TOTAL_ATTACKS:
+            break
+
+        # если исходная клетка уже использована в другом плане как цель — можно всё равно использовать её как источник
+        # виртуальная энергия
+        vp = int(board[sr][sc].power)
+        if vp <= 1:
+            continue
+
+        cur_r, cur_c = sr, sc
+        chain_steps = []
+
+        # строим шаги, пока есть виртуальная сила и не превышаем глубину
+        for _step in range(MAX_CHAIN_LEN):
+            if vp <= 1:
+                break
+
+            # собираем кандидатов вокруг текущей позиции с приоритетом:
+            # 1) вражеские базы (если не в нейтральной фазе)
+            # 2) нейтралы (cost 1)
+            # 3) враги с меньшей силой (cost = их сила)
+            candidates = []
+
+            for nr, nc in neighbors_coords(cur_r, cur_c, rows, cols):
+                # если цель уже запланирована другой цепочкой — пропустить
+                if (nr, nc) in planned_targets:
+                    continue
+
+                t = board[nr][nc]
+                # не атакуем свои клетки
+                if getattr(t, "owner", None) is bot:
+                    continue
+
+                # цель и её «стоимость»
+                if getattr(t, "owner", None) is None:
+                    # нейтрал: стоимость 1, приоритет высокий в neutral_phase
+                    candidates.append(("neutral", nr, nc, 1))
+                else:
+                    # вражеская клетка — стоимость равна её силе (в реальной атаке итоговая сила = vp - t.power)
+                    cost = getattr(t, "power", 1)
+                    if getattr(t, "is_base", False):
+                        # повысим приоритет баз
+                        candidates.append(("base", nr, nc, cost))
+                    else:
+                        candidates.append(("enemy", nr, nc, cost))
+
+            # сортируем кандидатов по приоритету в текущей фазе
+            def cand_key(x):
+                kind, nr, nc, cost = x
+                # в neutral_phase: нейтралы первее всего, затем слабые враги
+                if neutral_phase:
+                    if kind == "neutral":
+                        # prefer lower cost (always 1)
+                        return (0, cost)
+                    if kind == "enemy":
+                        return (1, cost)
+                    if kind == "base":
+                        return (2, cost)
+                else:
+                    # в агрессивной фазе: базы -> слабые враги -> нейтралы
+                    if kind == "base":
+                        return (0, cost)
+                    if kind == "enemy":
+                        return (1, cost)
+                    if kind == "neutral":
+                        return (2, cost)
+                return (3, cost)
+
+            candidates.sort(key=cand_key)
+
+            chosen = None
+            for kind, nr, nc, cost in candidates:
+                # если нейтрал — всегда можем атаковать (стоимость 1)
+                if kind == "neutral":
+                    chosen = (nr, nc, cost)
+                    break
+                # если враг/база — только если vp > cost (тогда захват возможен)
+                # но чтобы не стоять: можно разрешить vp == cost? нет — реальная логика требует vp > target.power
+                if vp > cost:
+                    chosen = (nr, nc, cost)
+                    break
+                # иначе — не можем захватить эту цель с текущей vp, пропустить
+                continue
+
+            if not chosen:
+                # не нашли подходящей цели для этой цепочки — завершаем цепь
+                break
+
+            tr, tc, cost = chosen
+            # добавляем шаг
+            chain_steps.append(((cur_r, cur_c), (tr, tc)))
+            planned_targets.add((tr, tc))
+
+            # уменьшаем виртуальную энергию: как в реальной атаке
+            if board[tr][tc].owner is None:
+                vp = vp - 1
+            else:
+                # если это враг — результат после захвата: new_power = vp - target_power
+                vp = vp - getattr(board[tr][tc], "power", 1)
+
+            # перемещаем указатель цепочки на захваченную клетку
+            cur_r, cur_c = tr, tc
+
+            # если цепочка возросла > лимита — выходим
+            if len(chain_steps) >= MAX_CHAIN_LEN or len(attacks) + len(chain_steps) >= MAX_TOTAL_ATTACKS:
+                break
+
+        # если для исходной клетки получились шаги, добавим их в общий список атак
+        if chain_steps:
+            attacks.extend(chain_steps)
+
+    # Если ни одна усиленная клетка не дала план — fallback: попробуем вернуть хотя бы одну доступную атаку
+    if not attacks:
+        # искать любую слабую/нейтральную клетку
+        for r, c in shape:
+            cell = board[r][c]
+            if getattr(cell, "owner", None) is not bot:
+                continue
+            for nr, nc in neighbors_coords(r, c, rows, cols):
+                t = board[nr][nc]
+                if t.owner is None or (t.owner is not bot and getattr(cell, "power", 0) > getattr(t, "power", 0)):
+                    return [((r, c), (nr, nc))]
+        return []
+
+    return attacks
 
 def find_enemy_base(bot, game):
     """
